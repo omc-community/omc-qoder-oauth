@@ -7,9 +7,9 @@
       "description": "Native Qoder provider for CLIProxyAPI with Qoder and Qoder CN OAuth, powered by the Oh-My-CPA ecosystem. Features dual-portal login, model discovery, OpenAI-compatible execution, tool calls and normalized quota.",
       "author": "Nolan Teh",
       "version": "0.1.1",
-      "repository": "https://github.com/WizisCool/omc-qoder-oauth",
-      "logo": "https://raw.githubusercontent.com/WizisCool/omc-qoder-oauth/refs/heads/main/assets/qoder-color.svg",
-      "homepage": "https://github.com/WizisCool/omc-qoder-oauth",
+      "repository": "https://github.com/omc-community/omc-qoder-oauth",
+      "logo": "https://raw.githubusercontent.com/omc-community/omc-qoder-oauth/refs/heads/main/assets/qoder-color.svg",
+      "homepage": "https://github.com/omc-community/omc-qoder-oauth",
       "license": "MIT",
       "tags": [
         "Provider",
