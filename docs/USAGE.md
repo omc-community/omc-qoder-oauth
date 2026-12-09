@@ -260,12 +260,14 @@ the credential's chat or job token without spending a refresh token.
 
 The response is normalized into a subscription (the plan name from the usage
 envelope, or `Enterprise` for an enterprise display mode) and one group of credit
-buckets: the plan's own credits, add-on credits, an organisation's shared package,
-and any dedicated resource packages. Each bucket reports the remaining fraction and
-a `N / M <unit> left` description. The plan credits bucket carries the plan's
-expiry as its reset time. A free account with no pool reports zero credits left
-rather than no data. Resets happen on the Qoder website; a reset request answers
-with that message instead of performing one.
+buckets: the plan's recurring `Monthly credits`, add-on credits, an organisation's
+shared package, and any dedicated resource packages. Each bucket reports the
+remaining fraction and a `N / M <unit> left` description, without duplicating the
+same pools into `summary` rows. The plan credits bucket carries `refreshAt` (falling
+back to `expiresAt`) as its reset time so CPA clients can render monthly window usage
+and forecast panels. A free account with no pool reports zero credits left rather
+than no data. Resets happen on the Qoder website; a reset request answers with that
+message instead of performing one.
 
 ## Error handling
 
