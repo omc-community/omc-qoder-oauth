@@ -174,6 +174,45 @@ func TestQoderEvents(t *testing.T) {
 			},
 		},
 		{
+			name:   "think blocks in content become reasoning",
+			frames: []string{textFrame("before <think>hidden thought</think> after")},
+			want:   wantEvents{text: "before  after", reasoning: "hidden thought", stop: "stop"},
+		},
+		{
+			name:   "stray think close tag is an upstream error",
+			frames: []string{textFrame("line</think>pull the wool.</think>##Case")},
+			want:   wantEvents{errStatus: 502, errText: unmatchedThinkCloseText},
+		},
+		{
+			name:   "observed noise fails before garbage reaches text",
+			frames: []string{textFrame("line</think>pull the wool.</think>##Case already completed技术 system training， (</think>I</think>Actual work been execute completed recovery.语句</think>")},
+			want:   wantEvents{errStatus: 502, errText: unmatchedThinkCloseText},
+		},
+		{
+			name:   "think tags split across frames",
+			frames: []string{textFrame("before <thi"), textFrame("nk>hidden</thi"), textFrame("nk> after")},
+			want:   wantEvents{text: "before  after", reasoning: "hidden", stop: "stop"},
+		},
+		{
+			name:   "unclosed think block at stream end becomes reasoning",
+			frames: []string{textFrame("before <think>hidden")},
+			want:   wantEvents{text: "before ", reasoning: "hidden", stop: "stop"},
+		},
+		{
+			name:   "partial think opener at stream end stays text",
+			frames: []string{textFrame("before <thi")},
+			want:   wantEvents{text: "before <thi", stop: "stop"},
+		},
+		{
+			name:   "think block before a tool call keeps both channels",
+			frames: []string{textFrame("<think>plan</think><tool_call>\n" + `{"name":"fs_read","arguments":{"path":"README.md"}}` + "\n</tool_call>")},
+			want: wantEvents{
+				reasoning: "plan",
+				calls:     []string{`0 fs_read {"path":"README.md"}`},
+				stop:      "tool_calls",
+			},
+		},
+		{
 			name:   "tool_call wrapping a JSON call",
 			frames: []string{textFrame("<tool_call>\n" + `{"name":"fs_read","arguments":{"path":"README.md"}}` + "\n</tool_call>")},
 			want: wantEvents{
