@@ -175,8 +175,13 @@ func TestQoderEvents(t *testing.T) {
 		},
 		{
 			name:   "think blocks in content become reasoning",
-			frames: []string{textFrame("before <think>hidden thought</think> after")},
-			want:   wantEvents{text: "before  after", reasoning: "hidden thought", stop: "stop"},
+			frames: []string{textFrame("<think>hidden thought</think>before after")},
+			want:   wantEvents{text: "before after", reasoning: "hidden thought", stop: "stop"},
+		},
+		{
+			name:   "literal think tags in code stay text",
+			frames: []string{textFrame(`const thinkOpen = "<think>"; const thinkClose = "</think>";`)},
+			want:   wantEvents{text: `const thinkOpen = "<think>"; const thinkClose = "</think>";`, stop: "stop"},
 		},
 		{
 			name:   "stray think close tag is an upstream error",
@@ -189,19 +194,29 @@ func TestQoderEvents(t *testing.T) {
 			want:   wantEvents{errStatus: 502, errText: unmatchedThinkCloseText},
 		},
 		{
+			name:   "observed noise with newline fails before garbage reaches text",
+			frames: []string{textFrame("The baseball journal needs head nature provide useful information.\n\n summarizeThe system plan，</think>Brief</think> summary</think>Let user wants: enter application currently and Princeton exact discussion.We encountered ( question � the#\"I just can run my工程师 Received Craft produced tool stdexec47Evaluate final following plan为 Wach helpful Nice</think></think>")},
+			want:   wantEvents{errStatus: 502, errText: unmatchedThinkCloseText},
+		},
+		{
+			name:   "observed noise with apostrophe fails before garbage reaches text",
+			frames: []string{textFrame("ll analysis observed's execution shows users bearing succeeded.</think>代语言模型就 default</think> text:I user wants we, Chinese stone itTo current response planpending tasks) 《 feature")},
+			want:   wantEvents{errStatus: 502, errText: unmatchedThinkCloseText},
+		},
+		{
 			name:   "think tags split across frames",
-			frames: []string{textFrame("before <thi"), textFrame("nk>hidden</thi"), textFrame("nk> after")},
-			want:   wantEvents{text: "before  after", reasoning: "hidden", stop: "stop"},
+			frames: []string{textFrame("<thi"), textFrame("nk>hidden</thi"), textFrame("nk>before after")},
+			want:   wantEvents{text: "before after", reasoning: "hidden", stop: "stop"},
 		},
 		{
 			name:   "unclosed think block at stream end becomes reasoning",
-			frames: []string{textFrame("before <think>hidden")},
-			want:   wantEvents{text: "before ", reasoning: "hidden", stop: "stop"},
+			frames: []string{textFrame("<think>hidden")},
+			want:   wantEvents{reasoning: "hidden", stop: "stop"},
 		},
 		{
 			name:   "partial think opener at stream end stays text",
-			frames: []string{textFrame("before <thi")},
-			want:   wantEvents{text: "before <thi", stop: "stop"},
+			frames: []string{textFrame("<thi")},
+			want:   wantEvents{text: "<thi", stop: "stop"},
 		},
 		{
 			name:   "think block before a tool call keeps both channels",
