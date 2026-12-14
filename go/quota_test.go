@@ -514,6 +514,11 @@ func TestQuotaFetchResetTimeResolution(t *testing.T) {
 			usageJSON: `{"userType":"personal_standard","expiresAt":"2026-05-01T00:00:00Z","userQuota":{"total":1000,"used":1000}}`,
 			wantReset: "",
 		},
+		{
+			name:      "year 10000 refreshAt is skipped in favor of valid RFC3339 expiresAt",
+			usageJSON: `{"userType":"personal_pro","refreshAt":253402300800000,"expiresAt":"2026-07-01T00:00:00Z","userQuota":{"total":1000,"used":200}}`,
+			wantReset: "2026-07-01T00:00:00Z",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -530,4 +535,17 @@ func TestQuotaFetchResetTimeResolution(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("sub-second refreshAt that truncates into the past falls back to future expiresAt", func(t *testing.T) {
+		withQuotaNow(t, time.Date(2026, 6, 1, 12, 0, 0, 500_000_000, time.UTC))
+		body := `{"displayMode":"qoder","qoderUsage":{"userType":"personal_pro","refreshAt":"2026-06-01T12:00:00.789Z","expiresAt":"2026-07-01T00:00:00Z","userQuota":{"total":1000,"used":200}}}`
+		got, err := quotaFetch(pluginapi.QuotaFetchRequest{Provider: credentialProvider, StorageJSON: testCredential(siteQoder)}, quotaSender(200, body))
+		if err != nil {
+			t.Fatalf("quotaFetch: %v", err)
+		}
+		want := "2026-07-01T00:00:00Z"
+		if got.Groups[0].Buckets[0].ResetTime != want {
+			t.Fatalf("resetTime = %q, want %q", got.Groups[0].Buckets[0].ResetTime, want)
+		}
+	})
 }

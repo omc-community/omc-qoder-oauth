@@ -208,9 +208,9 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	return out, nil
 }
 
-// futureResetTime returns the first candidate timestamp strictly after now,
-// formatted as UTC RFC3339, or empty when every candidate is absent, invalid,
-// or already elapsed.
+// futureResetTime returns the first candidate whose emitted UTC RFC3339
+// timestamp is valid and strictly after now, or empty when every candidate is
+// absent, invalid, out of RFC3339 year bounds, or already elapsed on the wire.
 func futureResetTime(now time.Time, candidates ...json.RawMessage) string {
 	for _, raw := range candidates {
 		ms := whenSaid(raw)
@@ -218,9 +218,15 @@ func futureResetTime(now time.Time, candidates ...json.RawMessage) string {
 			continue
 		}
 		at := time.UnixMilli(ms).UTC()
-		if at.After(now) {
-			return at.Format(time.RFC3339)
+		if at.Year() < 1 || at.Year() > 9999 {
+			continue
 		}
+		wire := at.Format(time.RFC3339)
+		parsed, err := time.Parse(time.RFC3339, wire)
+		if err != nil || !parsed.After(now) {
+			continue
+		}
+		return wire
 	}
 	return ""
 }
