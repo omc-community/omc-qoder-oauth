@@ -14,7 +14,16 @@ import (
 )
 
 // chatPath is the SSE endpoint Qoder's client talks to.
-const chatPath = "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
+const (
+	chatPath = "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
+
+	// maxStreamBootstrapReads bounds how many initial upstream SSE reads
+	// executeStream performs while waiting for the first emitted event (or a
+	// bootstrap refusal). This must comfortably cover small token-sized chunks
+	// across the thoughtSplitter bootstrap probe window without hanging on an
+	// empty upstream stream.
+	maxStreamBootstrapReads = 256
+)
 
 type credentialGate struct {
 	cond   *sync.Cond
@@ -318,6 +327,18 @@ func (p *streamPump) deliver(events []qoderEvent) bool {
 	return true
 }
 
+func (p *streamPump) finish() {
+	if !p.writer.saidSomething() {
+		closeStream(p.target, "Qoder ended without an answer")
+		return
+	}
+	if frame := p.writer.done(); len(frame) > 0 {
+		_ = emitStreamFrame(p.target, frame)
+	}
+	p.task.markAnswered(time.Now().UnixMilli())
+	closeStream(p.target, "")
+}
+
 func (p *streamPump) run() {
 	for {
 		r, err := readStreamChunk(p.source)
@@ -332,15 +353,7 @@ func (p *streamPump) run() {
 			if !p.deliver(p.events.flush()) {
 				return
 			}
-			if !p.writer.saidSomething() {
-				closeStream(p.target, "Qoder ended without an answer")
-				return
-			}
-			if frame := p.writer.done(); len(frame) > 0 {
-				_ = emitStreamFrame(p.target, frame)
-			}
-			p.task.markAnswered(time.Now().UnixMilli())
-			closeStream(p.target, "")
+			p.finish()
 			return
 		}
 	}
@@ -395,7 +408,8 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 		// arriving as a 200 stream that ends in an error.
 		var pending []qoderEvent
 		var refused *qoderFailure
-		for attempt := 0; attempt < 8 && len(pending) == 0; attempt++ {
+		streamDone := false
+		for attempt := 0; attempt < maxStreamBootstrapReads && len(pending) == 0; attempt++ {
 			r, err := readStreamChunk(response.StreamID)
 			if err != nil {
 				closeHostStream(response.StreamID)
@@ -404,6 +418,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			}
 			pending = append(pending, events.feed(r.Payload)...)
 			if r.Done {
+				streamDone = true
 				pending = append(pending, events.flush()...)
 				break
 			}
@@ -427,6 +442,10 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			defer release()
 			defer closeHostStream(pump.source)
 			if !pump.deliver(pending) {
+				return
+			}
+			if streamDone {
+				pump.finish()
 				return
 			}
 			pump.run()

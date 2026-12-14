@@ -603,9 +603,9 @@ func (q *qoderEvents) pieces(found []callPiece) ([]qoderEvent, bool) {
 	return out, true
 }
 
-func (q *qoderEvents) content(text string) ([]qoderEvent, bool) {
+func (q *qoderEvents) thoughtPieces(found []thoughtPiece) ([]qoderEvent, bool) {
 	var out []qoderEvent
-	for _, piece := range q.thought.feed(text) {
+	for _, piece := range found {
 		if piece.Err != "" {
 			return append(out, qoderEvent{Err: &qoderFailure{Status: 502, Message: piece.Err}}), false
 		}
@@ -624,23 +624,18 @@ func (q *qoderEvents) content(text string) ([]qoderEvent, bool) {
 	return out, true
 }
 
+func (q *qoderEvents) content(text string) ([]qoderEvent, bool) {
+	return q.thoughtPieces(q.thought.feed(text))
+}
+
+func (q *qoderEvents) commitContent() ([]qoderEvent, bool) {
+	return q.thoughtPieces(q.thought.markCommitted())
+}
+
 func (q *qoderEvents) flushContent() ([]qoderEvent, bool) {
-	var out []qoderEvent
-	for _, piece := range q.thought.flush() {
-		if piece.Err != "" {
-			return append(out, qoderEvent{Err: &qoderFailure{Status: 502, Message: piece.Err}}), false
-		}
-		if piece.Reasoning != "" {
-			q.said = true
-			out = append(out, qoderEvent{Reasoning: piece.Reasoning})
-		}
-		if piece.Text != "" {
-			pieces, ok := q.pieces(q.split.feed(piece.Text))
-			out = append(out, pieces...)
-			if !ok {
-				return out, false
-			}
-		}
+	out, ok := q.thoughtPieces(q.thought.flush())
+	if !ok {
+		return out, false
 	}
 	pieces, ok := q.pieces(q.split.flush())
 	out = append(out, pieces...)
@@ -737,6 +732,12 @@ func (q *qoderEvents) line(line string) []qoderEvent {
 		}
 	}
 	if delta.ReasoningContent != "" {
+		pieces, ok := q.commitContent()
+		out = append(out, pieces...)
+		if !ok {
+			q.closed = true
+			return out
+		}
 		q.said = true
 		out = append(out, qoderEvent{Reasoning: delta.ReasoningContent})
 	}
