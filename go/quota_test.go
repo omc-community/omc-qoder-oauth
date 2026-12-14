@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -42,7 +43,15 @@ func TestQuotaFetchReadsUsageWithTheDeviceToken(t *testing.T) {
 	}
 }
 
+func withQuotaNow(t *testing.T, now time.Time) {
+	t.Helper()
+	prev := quotaNow
+	quotaNow = func() time.Time { return now }
+	t.Cleanup(func() { quotaNow = prev })
+}
+
 func TestQuotaFetchNormalizesUsage(t *testing.T) {
+	withQuotaNow(t, time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC))
 	resetFromEpoch := time.UnixMilli(1790000000000).UTC().Format(time.RFC3339)
 	cases := []struct {
 		name string
@@ -55,6 +64,7 @@ func TestQuotaFetchNormalizesUsage(t *testing.T) {
 			want: pluginapi.QuotaFetchResponse{
 				Subscription: &pluginapi.QuotaSubscription{Plan: "personal_pro", TierName: "Qoder"},
 				Groups: []pluginapi.QuotaGroup{{
+					DisplayName: "Qoder",
 					Buckets: []pluginapi.QuotaBucket{
 						{Window: "Monthly credits", RemainingFraction: 0.06, ResetTime: "2026-02-03T04:05:06Z", Description: "120 / 2,000 credits left"},
 					},
@@ -67,6 +77,7 @@ func TestQuotaFetchNormalizesUsage(t *testing.T) {
 			want: pluginapi.QuotaFetchResponse{
 				Subscription: &pluginapi.QuotaSubscription{Plan: "personal_ultra", TierName: "Qoder"},
 				Groups: []pluginapi.QuotaGroup{{
+					DisplayName: "Qoder",
 					Buckets: []pluginapi.QuotaBucket{
 						{Window: "Monthly credits", RemainingFraction: 0.9725, ResetTime: "2026-02-02T00:00:00Z", Description: "19,450 / 20,000 credits left"},
 					},
@@ -79,6 +90,7 @@ func TestQuotaFetchNormalizesUsage(t *testing.T) {
 			want: pluginapi.QuotaFetchResponse{
 				Subscription: &pluginapi.QuotaSubscription{Plan: "personal_pro", TierName: "Qoder"},
 				Groups: []pluginapi.QuotaGroup{{
+					DisplayName: "Qoder",
 					Buckets: []pluginapi.QuotaBucket{
 						{Window: "Monthly credits", RemainingFraction: 0, Description: "0 / 1,000 credits left"},
 						{Window: "Add-on credits", RemainingFraction: 0.8, Description: "400 / 500 credits left"},
@@ -101,6 +113,7 @@ func TestQuotaFetchNormalizesUsage(t *testing.T) {
 			want: pluginapi.QuotaFetchResponse{
 				Subscription: &pluginapi.QuotaSubscription{Plan: "personal_standard", TierName: "Qoder"},
 				Groups: []pluginapi.QuotaGroup{{
+					DisplayName: "Qoder",
 					Buckets: []pluginapi.QuotaBucket{
 						{Window: "Monthly credits", RemainingFraction: 0, ResetTime: resetFromEpoch, Description: "0 credits left"},
 					},
@@ -113,7 +126,8 @@ func TestQuotaFetchNormalizesUsage(t *testing.T) {
 			want: pluginapi.QuotaFetchResponse{
 				Subscription: &pluginapi.QuotaSubscription{Plan: "personal_standard", TierName: "Qoder"},
 				Groups: []pluginapi.QuotaGroup{{
-					Buckets: []pluginapi.QuotaBucket{{Window: "Monthly credits", RemainingFraction: 0, Description: "0 credits left"}},
+					DisplayName: "Qoder",
+					Buckets:     []pluginapi.QuotaBucket{{Window: "Monthly credits", RemainingFraction: 0, Description: "0 credits left"}},
 				}},
 			},
 		},
@@ -123,6 +137,7 @@ func TestQuotaFetchNormalizesUsage(t *testing.T) {
 			want: pluginapi.QuotaFetchResponse{
 				Subscription: &pluginapi.QuotaSubscription{Plan: "personal_ultra", TierName: "Qoder"},
 				Groups: []pluginapi.QuotaGroup{{
+					DisplayName: "Qoder",
 					Buckets: []pluginapi.QuotaBucket{
 						{Window: "Monthly credits", RemainingFraction: 0.3, ResetTime: "2026-05-06T07:08:09Z", Description: "600 / 2,000 credits left"},
 						{Window: "Add-on credits", RemainingFraction: 0, Description: "0 / 300 credits left"},
@@ -138,8 +153,22 @@ func TestQuotaFetchNormalizesUsage(t *testing.T) {
 			want: pluginapi.QuotaFetchResponse{
 				Subscription: &pluginapi.QuotaSubscription{Plan: "Qoder", TierName: "Qoder"},
 				Groups: []pluginapi.QuotaGroup{{
+					DisplayName: "Qoder",
 					Buckets: []pluginapi.QuotaBucket{
 						{Window: "Monthly credits", RemainingFraction: 0.8, Description: "10 / 12.5 credits left"},
+					},
+				}},
+			},
+		},
+		{
+			name: "custom userQuota name is preserved",
+			body: `{"displayMode":"qoder","qoderUsage":{"userType":"personal_pro","refreshAt":"2026-02-01T00:00:00Z","userQuota":{"name":"Pro Credits","total":1000,"used":250,"unit":"credits"}}}`,
+			want: pluginapi.QuotaFetchResponse{
+				Subscription: &pluginapi.QuotaSubscription{Plan: "personal_pro", TierName: "Qoder"},
+				Groups: []pluginapi.QuotaGroup{{
+					DisplayName: "Qoder",
+					Buckets: []pluginapi.QuotaBucket{
+						{Window: "Pro Credits", RemainingFraction: 0.75, ResetTime: "2026-02-01T00:00:00Z", Description: "750 / 1,000 credits left"},
 					},
 				}},
 			},
@@ -341,7 +370,7 @@ func TestQuotaFetchFallsBackToAccessWhenDeviceTokenRefused(t *testing.T) {
 			if resp.Subscription == nil || resp.Subscription.Plan != "personal_pro" {
 				t.Fatalf("subscription = %+v", resp.Subscription)
 			}
-			if len(resp.Groups) != 1 || len(resp.Groups[0].Buckets) != 1 || resp.Groups[0].Buckets[0].RemainingFraction != 0.75 {
+			if len(resp.Groups) != 1 || resp.Groups[0].DisplayName != "Qoder" || len(resp.Groups[0].Buckets) != 1 || resp.Groups[0].Buckets[0].RemainingFraction != 0.75 {
 				t.Fatalf("groups = %+v", resp.Groups)
 			}
 			if len(resp.Summary) != 0 {
@@ -386,7 +415,7 @@ func TestQuotaFetchHidesOpaquePoolNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Groups) != 1 || len(resp.Groups[0].Buckets) != 2 {
+	if len(resp.Groups) != 1 || resp.Groups[0].DisplayName != "Qoder" || len(resp.Groups[0].Buckets) != 2 {
 		t.Fatalf("groups = %+v", resp.Groups)
 	}
 	buckets := resp.Groups[0].Buckets
@@ -418,5 +447,87 @@ func TestOpaquePoolName(t *testing.T) {
 		if got := opaquePoolName(name); got != want {
 			t.Errorf("opaquePoolName(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+func TestQuotaFetchResetTimeResolution(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	withQuotaNow(t, now)
+
+	futureSec := now.Add(24 * time.Hour).Unix()
+	futureSecRFC := time.Unix(futureSec, 0).UTC().Format(time.RFC3339)
+	futureMs := now.Add(48 * time.Hour).UnixMilli()
+	futureMsRFC := time.UnixMilli(futureMs).UTC().Format(time.RFC3339)
+
+	cases := []struct {
+		name      string
+		usageJSON string
+		wantReset string
+	}{
+		{
+			name:      "snake case refresh_at takes precedence over expires_at",
+			usageJSON: `{"user_type":"personal_pro","refresh_at":"2026-06-10T00:00:00Z","expires_at":"2027-01-01T00:00:00Z","user_quota":{"total":1000,"used":200}}`,
+			wantReset: "2026-06-10T00:00:00Z",
+		},
+		{
+			name:      "numeric unix seconds refreshAt",
+			usageJSON: fmt.Sprintf(`{"userType":"personal_pro","refreshAt":%d,"userQuota":{"total":1000,"used":200}}`, futureSec),
+			wantReset: futureSecRFC,
+		},
+		{
+			name:      "numeric unix milliseconds refreshAt",
+			usageJSON: fmt.Sprintf(`{"userType":"personal_pro","refreshAt":%d,"userQuota":{"total":1000,"used":200}}`, futureMs),
+			wantReset: futureMsRFC,
+		},
+		{
+			name:      "empty refreshAt falls back to future expiresAt",
+			usageJSON: `{"userType":"personal_pro","refreshAt":"","expiresAt":"2026-07-01T00:00:00Z","userQuota":{"total":1000,"used":200}}`,
+			wantReset: "2026-07-01T00:00:00Z",
+		},
+		{
+			name:      "zero refreshAt falls back to future expiresAt",
+			usageJSON: `{"userType":"personal_pro","refreshAt":0,"expiresAt":"2026-07-01T00:00:00Z","userQuota":{"total":1000,"used":200}}`,
+			wantReset: "2026-07-01T00:00:00Z",
+		},
+		{
+			name:      "invalid refreshAt falls back to future expiresAt",
+			usageJSON: `{"userType":"personal_pro","refreshAt":"not-a-timestamp","expiresAt":"2026-07-01T00:00:00Z","userQuota":{"total":1000,"used":200}}`,
+			wantReset: "2026-07-01T00:00:00Z",
+		},
+		{
+			name:      "expired refreshAt falls back to future expiresAt",
+			usageJSON: `{"userType":"personal_pro","refreshAt":"2026-05-01T00:00:00Z","expiresAt":"2026-07-01T00:00:00Z","userQuota":{"total":1000,"used":200}}`,
+			wantReset: "2026-07-01T00:00:00Z",
+		},
+		{
+			name:      "refreshAt equal to now is treated as expired and falls back",
+			usageJSON: `{"userType":"personal_pro","refreshAt":"2026-06-01T12:00:00Z","expiresAt":"2026-07-01T00:00:00Z","userQuota":{"total":1000,"used":200}}`,
+			wantReset: "2026-07-01T00:00:00Z",
+		},
+		{
+			name:      "both refreshAt and expiresAt expired leaves ResetTime empty",
+			usageJSON: `{"userType":"personal_standard","refreshAt":"2026-05-01T00:00:00Z","expiresAt":"2026-06-01T11:59:59Z","userQuota":{"total":0,"used":0}}`,
+			wantReset: "",
+		},
+		{
+			name:      "only expired expiresAt leaves ResetTime empty",
+			usageJSON: `{"userType":"personal_standard","expiresAt":"2026-05-01T00:00:00Z","userQuota":{"total":1000,"used":1000}}`,
+			wantReset: "",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := `{"displayMode":"qoder","qoderUsage":` + c.usageJSON + `}`
+			got, err := quotaFetch(pluginapi.QuotaFetchRequest{Provider: credentialProvider, StorageJSON: testCredential(siteQoder)}, quotaSender(200, body))
+			if err != nil {
+				t.Fatalf("quotaFetch: %v", err)
+			}
+			if len(got.Groups) != 1 || got.Groups[0].DisplayName != "Qoder" || len(got.Groups[0].Buckets) != 1 {
+				t.Fatalf("groups = %+v", got.Groups)
+			}
+			if got.Groups[0].Buckets[0].ResetTime != c.wantReset {
+				t.Fatalf("resetTime = %q, want %q", got.Groups[0].Buckets[0].ResetTime, c.wantReset)
+			}
+		})
 	}
 }

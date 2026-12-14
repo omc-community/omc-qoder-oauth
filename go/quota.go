@@ -12,6 +12,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+// quotaNow returns the current time for filtering expired reset timestamps.
+// Tests override it to keep reset-time assertions deterministic.
+var quotaNow = time.Now
+
 // quotaPool is one credit pool of Qoder's usage envelope: the plan's own
 // credits, add-on credits and an organisation's shared package.
 type quotaPool struct {
@@ -142,14 +146,7 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	usage := first(env.Usage, env.UsageSnake)
 	plan := firstNonEmpty(usage.UserType, usage.UserTypeAlt, "Qoder")
 	out.Subscription = &pluginapi.QuotaSubscription{Plan: plan, TierName: "Qoder"}
-	reset := ""
-	resetAt := expiresAt(usage.RefreshAt, usage.RefreshAtAlt)
-	if resetAt <= 0 {
-		resetAt = expiresAt(usage.ExpiresAt, usage.ExpiresAtAlt)
-	}
-	if resetAt > 0 {
-		reset = time.UnixMilli(resetAt).UTC().Format(time.RFC3339)
-	}
+	reset := futureResetTime(quotaNow(), usage.RefreshAt, usage.RefreshAtAlt, usage.ExpiresAt, usage.ExpiresAtAlt)
 	var pools []quotaPool
 	add := func(p *usagePool, fallback string, plan bool) {
 		total, used, ok := p.numbers()
@@ -160,7 +157,7 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 		// names some pools with activation codes ("act-20261105-316"), which
 		// are identifiers rather than something an operator can read. For the
 		// recurring plan pool, bare "Credits" is upgraded to "Monthly credits"
-		// so CPA clients recognize the monthly window for usage and forecast cards.
+		// to distinguish it from "Add-on credits" and keep window naming explicit.
 		name := strings.TrimSpace(p.Name)
 		if name == "" || opaquePoolName(name) || (plan && strings.EqualFold(name, "credits")) {
 			name = fallback
@@ -185,10 +182,10 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 		}
 		add(&dedicated[i], label, false)
 	}
-	// Leave DisplayName empty so hosts display clean bucket titles ("Monthly credits",
-	// "Add-on credits") without repeating the credential provider header, and do not
-	// mirror buckets into Summary (which CPA clients render as duplicate progressless rows).
-	group := pluginapi.QuotaGroup{}
+	// Keep the group named "Qoder" so hosts never fall back to a placeholder
+	// label like "Group 1", and omit Summary so buckets are not duplicated as
+	// separate summary rows.
+	group := pluginapi.QuotaGroup{DisplayName: "Qoder"}
 	if len(pools) == 0 {
 		// A free account with an empty plan: Qoder's client counts that pool as
 		// 0/0 as out of credits, so this is no credits left rather than no data.
@@ -209,6 +206,23 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	}
 	out.Groups = append(out.Groups, group)
 	return out, nil
+}
+
+// futureResetTime returns the first candidate timestamp strictly after now,
+// formatted as UTC RFC3339, or empty when every candidate is absent, invalid,
+// or already elapsed.
+func futureResetTime(now time.Time, candidates ...json.RawMessage) string {
+	for _, raw := range candidates {
+		ms := whenSaid(raw)
+		if ms <= 0 {
+			continue
+		}
+		at := time.UnixMilli(ms).UTC()
+		if at.After(now) {
+			return at.Format(time.RFC3339)
+		}
+	}
+	return ""
 }
 
 // opaquePoolName reports a pool name that carries an identifier rather than
