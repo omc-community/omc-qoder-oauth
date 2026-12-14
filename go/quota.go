@@ -12,6 +12,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+// quotaNow returns the current time for filtering expired reset timestamps.
+// Tests override it to keep reset-time assertions deterministic.
+var quotaNow = time.Now
+
 // quotaPool is one credit pool of Qoder's usage envelope: the plan's own
 // credits, add-on credits and an organisation's shared package.
 type quotaPool struct {
@@ -22,8 +26,6 @@ type quotaPool struct {
 	Unit      string
 	// Plan marks the plan's own credits, the pool Qoder refreshes when the plan does.
 	Plan bool
-	// Key is the stable summary-metric name for this pool.
-	Key string
 }
 
 // usageEnvelope is the usage endpoint's answer: the panel it tells the account
@@ -39,6 +41,8 @@ type usageEnvelope struct {
 type usageNode struct {
 	UserType     string          `json:"userType"`
 	UserTypeAlt  string          `json:"user_type"`
+	RefreshAt    json.RawMessage `json:"refreshAt"`
+	RefreshAtAlt json.RawMessage `json:"refresh_at"`
 	ExpiresAt    json.RawMessage `json:"expiresAt"`
 	ExpiresAtAlt json.RawMessage `json:"expires_at"`
 	UserQuota    *usagePool      `json:"userQuota"`
@@ -142,54 +146,50 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	usage := first(env.Usage, env.UsageSnake)
 	plan := firstNonEmpty(usage.UserType, usage.UserTypeAlt, "Qoder")
 	out.Subscription = &pluginapi.QuotaSubscription{Plan: plan, TierName: "Qoder"}
-	reset := ""
-	if at := expiresAt(usage.ExpiresAt, usage.ExpiresAtAlt); at > 0 {
-		reset = time.UnixMilli(at).UTC().Format(time.RFC3339)
-	}
+	reset := futureResetTime(quotaNow(), usage.RefreshAt, usage.RefreshAtAlt, usage.ExpiresAt, usage.ExpiresAtAlt)
 	var pools []quotaPool
-	add := func(p *usagePool, fallback, key string, plan bool) {
+	add := func(p *usagePool, fallback string, plan bool) {
 		total, used, ok := p.numbers()
 		if !ok {
 			return
 		}
 		// A pool's own name is display text only when it reads as one: Qoder
 		// names some pools with activation codes ("act-20261105-316"), which
-		// are identifiers rather than something an operator can read.
+		// are identifiers rather than something an operator can read. For the
+		// recurring plan pool, bare "Credits" is upgraded to "Monthly credits"
+		// to distinguish it from "Add-on credits" and keep window naming explicit.
 		name := strings.TrimSpace(p.Name)
-		if name == "" || opaquePoolName(name) {
+		if name == "" || opaquePoolName(name) || (plan && strings.EqualFold(name, "credits")) {
 			name = fallback
 		}
 		unit := strings.TrimSpace(p.Unit)
 		if unit == "" {
 			unit = "credits"
 		}
-		pools = append(pools, quotaPool{Name: name, Key: key, Total: total, Used: used, Remaining: math.Max(0, total-used), Unit: unit, Plan: plan})
+		pools = append(pools, quotaPool{Name: name, Total: total, Used: used, Remaining: math.Max(0, total-used), Unit: unit, Plan: plan})
 	}
-	add(first(usage.UserQuota, usage.UserQuotaAlt), "Credits", "credits", true)
-	add(first(usage.AddOn, usage.AddOnAlt), "Add-on credits", "addon_credits", false)
-	add(first(usage.Org, usage.OrgAlt), "Shared credits", "shared_credits", false)
+	add(first(usage.UserQuota, usage.UserQuotaAlt), "Monthly credits", true)
+	add(first(usage.AddOn, usage.AddOnAlt), "Add-on credits", false)
+	add(first(usage.Org, usage.OrgAlt), "Shared credits", false)
 	dedicated := usage.Dedicated
 	if len(dedicated) == 0 {
 		dedicated = usage.DedicatedAlt
 	}
 	for i := range dedicated {
 		label := "Dedicated credits"
-		key := "dedicated_credits"
 		if len(dedicated) > 1 {
 			label = fmt.Sprintf("Dedicated credits %d", i+1)
-			key = fmt.Sprintf("dedicated_credits_%d", i+1)
 		}
-		add(&dedicated[i], label, key, false)
+		add(&dedicated[i], label, false)
 	}
-	// The group is the product; each bucket names its own pool, so a host that
-	// prefixes the group prints "Qoder · Add-on credits" rather than repeating
-	// an opaque pool identifier.
+	// Keep the group named "Qoder" so hosts never fall back to a placeholder
+	// label like "Group 1", and omit Summary so buckets are not duplicated as
+	// separate summary rows.
 	group := pluginapi.QuotaGroup{DisplayName: "Qoder"}
 	if len(pools) == 0 {
 		// A free account with an empty plan: Qoder's client counts that pool as
 		// 0/0 as out of credits, so this is no credits left rather than no data.
-		group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{Window: "Credits", Description: "0 credits left", ResetTime: reset})
-		out.Summary = append(out.Summary, pluginapi.QuotaMetric{Key: "credits", Label: "Credits", Value: 0, Unit: "credits", Format: "number"})
+		group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{Window: "Monthly credits", Description: "0 credits left", ResetTime: reset})
 		out.Groups = append(out.Groups, group)
 		return out, nil
 	}
@@ -203,10 +203,32 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 			bucket.ResetTime = reset
 		}
 		group.Buckets = append(group.Buckets, bucket)
-		out.Summary = append(out.Summary, pluginapi.QuotaMetric{Key: p.Key, Label: p.Name, Value: p.Remaining, Unit: p.Unit, Format: "number"})
 	}
 	out.Groups = append(out.Groups, group)
 	return out, nil
+}
+
+// futureResetTime returns the first candidate whose emitted UTC RFC3339
+// timestamp is valid and strictly after now, or empty when every candidate is
+// absent, invalid, out of RFC3339 year bounds, or already elapsed on the wire.
+func futureResetTime(now time.Time, candidates ...json.RawMessage) string {
+	for _, raw := range candidates {
+		ms := whenSaid(raw)
+		if ms <= 0 {
+			continue
+		}
+		at := time.UnixMilli(ms).UTC()
+		if at.Year() < 1 || at.Year() > 9999 {
+			continue
+		}
+		wire := at.Format(time.RFC3339)
+		parsed, err := time.Parse(time.RFC3339, wire)
+		if err != nil || !parsed.After(now) {
+			continue
+		}
+		return wire
+	}
+	return ""
 }
 
 // opaquePoolName reports a pool name that carries an identifier rather than
