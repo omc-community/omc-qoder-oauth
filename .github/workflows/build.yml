@@ -78,12 +78,14 @@ jobs:
             ext: so
           - goos: darwin
             goarch: amd64
-            runner: macos-15-intel
+            runner: ubuntu-24.04
             ext: dylib
+            zig_target: x86_64-macos.13.0
           - goos: darwin
             goarch: arm64
-            runner: macos-15
+            runner: ubuntu-24.04
             ext: dylib
+            zig_target: aarch64-macos.13.0
           - goos: windows
             goarch: amd64
             runner: ubuntu-24.04
@@ -112,14 +114,32 @@ jobs:
           fi
           python3 .github/scripts/release_metadata.py "${args[@]}"
           echo "ARCHIVE_NAME=${PLUGIN_ID}_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" >> "${GITHUB_ENV}"
-      - name: Install Zig for Windows builds
-        if: matrix.goos == 'windows'
+      - name: Install Zig for cross builds
+        if: matrix.zig_target != ''
         shell: bash
         run: |
           set -euo pipefail
           zig_archive="${RUNNER_TEMP}/zig-0.17.0.tar.xz"
-          curl -fsSL "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o "${zig_archive}"
-          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  ${zig_archive}" | sha256sum -c -
+          zig_sha256="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+          downloaded=0
+          for base in \
+            "https://zigmirror.com" \
+            "https://zig.bcr.ist" \
+            "https://zig.chainsafe.dev" \
+            "https://ziglang.org/download/0.17.0"; do
+            if curl -fsSL --connect-timeout 10 --speed-time 15 --speed-limit 200000 \
+              "${base}/zig-x86_64-linux-0.17.0.tar.xz" -o "${zig_archive}"; then
+              if echo "${zig_sha256}  ${zig_archive}" | sha256sum -c -; then
+                downloaded=1
+                break
+              fi
+            fi
+            rm -f "${zig_archive}"
+          done
+          if [[ "${downloaded}" != "1" ]]; then
+            curl -fsSL "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o "${zig_archive}"
+          fi
+          echo "${zig_sha256}  ${zig_archive}" | sha256sum -c -
           mkdir -p "${RUNNER_TEMP}/zig"
           tar -xJf "${zig_archive}" -C "${RUNNER_TEMP}/zig" --strip-components=1
           echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
@@ -133,6 +153,61 @@ jobs:
           cat > "${wrapper}" <<EOF
           #!/bin/sh
           exec zig cc -target ${{ matrix.zig_target }} "\$@"
+          EOF
+          chmod +x "${wrapper}"
+          echo "CC=${wrapper}" >> "${GITHUB_ENV}"
+      - name: Configure macOS C compiler and TBD stubs
+        if: matrix.goos == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stubs="${RUNNER_TEMP}/darwin-stubs"
+          mkdir -p "${stubs}/usr/lib" \
+            "${stubs}/System/Library/Frameworks/CoreFoundation.framework" \
+            "${stubs}/System/Library/Frameworks/Security.framework"
+          cat > "${stubs}/usr/lib/libresolv.tbd" <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+          install-name:    '/usr/lib/libresolv.9.dylib'
+          exports:
+            - targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+              symbols:         [ _res_9_nclose, _res_9_ninit, _res_9_nsearch ]
+          ...
+          EOF
+          cat > "${stubs}/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation.tbd" <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+          install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'
+          exports:
+            - targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+              symbols:         [ _CFArrayAppendValue, _CFArrayCreateMutable, _CFArrayGetCount,
+                                 _CFArrayGetValueAtIndex, _CFDataCreate, _CFDataGetBytePtr,
+                                 _CFDataGetLength, _CFDateCreate, _CFDictionaryGetValueIfPresent,
+                                 _CFEqual, _CFErrorCopyDescription, _CFErrorGetCode,
+                                 _CFNumberGetValue, _CFRelease, _CFStringCreateExternalRepresentation,
+                                 _CFStringCreateWithBytes ]
+          ...
+          EOF
+          cat > "${stubs}/System/Library/Frameworks/Security.framework/Security.tbd" <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+          install-name:    '/System/Library/Frameworks/Security.framework/Versions/A/Security'
+          exports:
+            - targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+              symbols:         [ _SecCertificateCopyData, _SecCertificateCreateWithData,
+                                 _SecPolicyCreateSSL, _SecTrustCopyCertificateChain,
+                                 _SecTrustCreateWithCertificates, _SecTrustEvaluate,
+                                 _SecTrustEvaluateWithError, _SecTrustSetVerifyDate ]
+          ...
+          EOF
+          wrapper="${RUNNER_TEMP}/zigcc/${{ matrix.goarch }}-apple-darwin-cc"
+          mkdir -p "$(dirname "${wrapper}")"
+          cat > "${wrapper}" <<EOF
+          #!/bin/sh
+          exec zig cc -target ${{ matrix.zig_target }} -L"${stubs}/usr/lib" -F"${stubs}/System/Library/Frameworks" -Wl,-headerpad_max_install_names "\$@"
           EOF
           chmod +x "${wrapper}"
           echo "CC=${wrapper}" >> "${GITHUB_ENV}"
@@ -153,8 +228,110 @@ jobs:
             -o "../dist/${PLUGIN_ID}.${{ matrix.ext }}" .
           rm -f "../dist/${PLUGIN_ID}.h"
       - name: Native ABI and descriptor smoke test
-        if: matrix.goos != 'windows'
+        if: matrix.goos == 'linux'
         run: python3 .github/scripts/smoke-native.py --library "dist/${PLUGIN_ID}.${{ matrix.ext }}" --version "${VERSION}"
+      - name: Verify Mach-O ABI and code signature
+        if: matrix.goos == 'darwin'
+        env:
+          TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, struct
+          from pathlib import Path
+
+          plugin_id = os.environ["PLUGIN_ID"]
+          arch = os.environ["TARGET_ARCH"]
+          lib = Path(f"dist/{plugin_id}.dylib")
+          data = lib.read_bytes()
+
+          magic, cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+          assert magic == 0xFEEDFACF, f"not 64-bit Mach-O: {hex(magic)}"
+          assert filetype == 0x6, f"not MH_DYLIB: {hex(filetype)}"
+          want_cpu = {"amd64": 0x1000007, "arm64": 0x100000C}[arch]
+          assert cputype == want_cpu, f"cputype {hex(cputype)} != {hex(want_cpu)}"
+
+          allowed_dylibs = {
+              "/usr/lib/libSystem.B.dylib",
+              "/usr/lib/libresolv.9.dylib",
+              "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+              "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+          }
+          off = 32
+          symoff = nsyms = stroff = 0
+          id_dylib = None
+          dylibs = []
+          segs = []
+          first_sect_off = None
+          codesig = None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", data, off)
+              if cmd == 0x19:
+                  segname, vmaddr, vmsize, fileoff, filesize, _, _, nsects, _ = struct.unpack_from("<16sQQQQIIII", data, off + 8)
+                  sname = segname.split(b"\x00", 1)[0].decode()
+                  segs.append((sname, vmaddr, vmsize, fileoff, filesize))
+                  if sname == "__TEXT":
+                      for s in range(nsects):
+                          _, _, _, _, sect_off = struct.unpack_from("<16s16sQQI", data, off + 72 + s * 80)
+                          if sect_off > 0 and (first_sect_off is None or sect_off < first_sect_off):
+                              first_sect_off = sect_off
+              elif cmd == 0x2:
+                  symoff, nsyms, stroff, _ = struct.unpack_from("<IIII", data, off + 8)
+              elif cmd == 0xD:
+                  so = struct.unpack_from("<I", data, off + 8)[0]
+                  id_dylib = data[off + so : off + cmdsize].split(b"\x00", 1)[0].decode()
+              elif cmd == 0xC:
+                  so = struct.unpack_from("<I", data, off + 8)[0]
+                  dylibs.append(data[off + so : off + cmdsize].split(b"\x00", 1)[0].decode())
+              elif cmd == 0x1D:
+                  codesig = struct.unpack_from("<II", data, off + 8)
+              off += cmdsize
+
+          assert id_dylib == f"{plugin_id}.dylib", f"unexpected LC_ID_DYLIB: {id_dylib!r}"
+          assert "/usr/lib/libSystem.B.dylib" in dylibs, f"missing libSystem in {dylibs}"
+          assert set(dylibs).issubset(allowed_dylibs), f"unexpected LC_LOAD_DYLIB: {dylibs}"
+          assert first_sect_off is not None and first_sect_off - (32 + sizeofcmds) >= 4096, "insufficient Mach-O headerpad"
+
+          for i in range(len(segs) - 1):
+              sname, _, _, fo, fs = segs[i]
+              next_fo = segs[i + 1][3]
+              assert all(b == 0 for b in data[fo + fs : next_fo]), f"non-zero gap after {sname}"
+
+          exports = set()
+          for i in range(nsyms):
+              n_strx, n_type, _, _, _ = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
+              if (n_type & 0x0E) == 0x0E and (n_type & 0x01):
+                  end = data.find(b"\x00", stroff + n_strx)
+                  exports.add(data[stroff + n_strx : end].decode("utf-8", "replace"))
+          assert "_cliproxy_plugin_init" in exports, "missing exported _cliproxy_plugin_init"
+
+          if arch == "arm64":
+              assert codesig is not None, "darwin/arm64 dylib missing LC_CODE_SIGNATURE"
+              cs_off, cs_size = codesig
+              assert cs_off % 16 == 0 and cs_off + cs_size <= len(data)
+              smagic, _, count = struct.unpack_from(">III", data, cs_off)
+              assert smagic == 0xFADE0CC0, f"bad SuperBlob magic: {hex(smagic)}"
+              cd_verified = False
+              for i in range(count):
+                  btype, boff = struct.unpack_from(">II", data, cs_off + 12 + i * 8)
+                  if btype == 0:
+                      cd = cs_off + boff
+                      (cd_magic, _, _, cflags, hash_off, _, _, n_code, code_limit,
+                       hash_size, hash_type, _, page_shift, _) = struct.unpack_from(">IIIIIIIIIBBBBI", data, cd)
+                      assert cd_magic == 0xFADE0C02, f"bad CodeDirectory magic: {hex(cd_magic)}"
+                      assert (cflags & 0x2) != 0, f"missing CS_ADHOC flag: {hex(cflags)}"
+                      assert hash_type == 2 and hash_size == 32, f"unexpected hash type/size: {hash_type}/{hash_size}"
+                      assert code_limit == cs_off, f"code_limit {code_limit} != cs_off {cs_off}"
+                      page_size = 1 << page_shift
+                      for p in range(n_code):
+                          start = p * page_size
+                          end = min(start + page_size, code_limit)
+                          want = data[cd + hash_off + p * hash_size : cd + hash_off + (p + 1) * hash_size]
+                          got = hashlib.sha256(data[start:end]).digest()
+                          assert got == want, f"CodeDirectory page {p} hash mismatch"
+                      cd_verified = True
+              assert cd_verified, "LC_CODE_SIGNATURE missing CodeDirectory slot"
+          print(f"Mach-O verified: {lib.name} ({arch}), headerpad={first_sect_off - (32 + sizeofcmds)}B, dylibs={len(dylibs)}, codesig={'verified' if arch == 'arm64' else 'n/a'}")
+          PY
       - name: Package plugin
         run: |
           set -euo pipefail
