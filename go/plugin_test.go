@@ -1055,3 +1055,137 @@ func TestStreamRetriesWithDeviceTokenWhenSignInLapsed(t *testing.T) {
 		t.Fatalf("frames = %s", joined())
 	}
 }
+
+func TestExecuteStreamThoughtBootstrap(t *testing.T) {
+	payload := []byte(`{"model":"ultimate","messages":[{"role":"user","content":"hi"}]}`)
+	modelSender := func() *fakeSender {
+		return &fakeSender{reply: func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return jsonResponse(`{"app":[{"key":"ultimate","enable":true}]}`), nil
+		}}
+	}
+
+	t.Run("leading newline then stray think close returns 502 with zero emitted frames", func(t *testing.T) {
+		resetListingCache()
+		origRead, origEmit, origOpen := readStreamChunk, emitStreamFrame, openHTTPStream
+		t.Cleanup(func() { readStreamChunk, emitStreamFrame, openHTTPStream = origRead, origEmit, origOpen })
+
+		chunks := []string{textFrame("\n"), textFrame("</think>noise")}
+		idx := 0
+		openHTTPStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+			return hostStreamResponse{StatusCode: 200, StreamID: "noise-leading-nl"}, nil
+		}
+		readStreamChunk = func(id string) (hostReadResponse, error) {
+			if idx >= len(chunks) {
+				return hostReadResponse{Done: true}, nil
+			}
+			c := chunks[idx]
+			idx++
+			return hostReadResponse{Payload: []byte(c)}, nil
+		}
+		emitted := 0
+		emitStreamFrame = func(id string, payload []byte) error {
+			emitted++
+			return nil
+		}
+
+		_, err := executeStream(pluginapi.ExecutorRequest{Model: "ultimate", Payload: payload, StorageJSON: testCredential(siteQoder), AuthID: "a"}, "", "target", modelSender())
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) {
+			t.Fatalf("err = %#v, want *pluginabi.Error", err)
+		}
+		if perr.HTTPStatus != http.StatusBadGateway || perr.Code != "upstream_error" || !strings.Contains(perr.Message, unmatchedThinkCloseText) {
+			t.Fatalf("plugin error = %+v", perr)
+		}
+		if emitted != 0 {
+			t.Fatalf("emitted %d stream frames before bootstrap 502, want 0", emitted)
+		}
+	})
+
+	t.Run("observed noise across many small chunks fails inside bootstrap with zero emitted frames", func(t *testing.T) {
+		resetListingCache()
+		origRead, origEmit, origOpen := readStreamChunk, emitStreamFrame, openHTTPStream
+		t.Cleanup(func() { readStreamChunk, emitStreamFrame, openHTTPStream = origRead, origEmit, origOpen })
+
+		noise := "The baseball journal needs head nature provide useful information.\n\n summarizeThe system plan，</think>Brief</think> summary</think>Let user wants"
+		frames := framesForChunks(splitIntoChunks(noise, 6))
+		idx := 0
+		openHTTPStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+			return hostStreamResponse{StatusCode: 200, StreamID: "noise-chunked"}, nil
+		}
+		readStreamChunk = func(id string) (hostReadResponse, error) {
+			if idx >= len(frames) {
+				return hostReadResponse{Done: true}, nil
+			}
+			c := frames[idx]
+			idx++
+			return hostReadResponse{Payload: []byte(c)}, nil
+		}
+		emitted := 0
+		emitStreamFrame = func(id string, payload []byte) error {
+			emitted++
+			return nil
+		}
+
+		_, err := executeStream(pluginapi.ExecutorRequest{Model: "ultimate", Payload: payload, StorageJSON: testCredential(siteQoder), AuthID: "a"}, "", "target", modelSender())
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) {
+			t.Fatalf("err = %#v, want *pluginabi.Error", err)
+		}
+		if perr.HTTPStatus != http.StatusBadGateway || perr.Code != "upstream_error" || !strings.Contains(perr.Message, unmatchedThinkCloseText) {
+			t.Fatalf("plugin error = %+v", perr)
+		}
+		if emitted != 0 {
+			t.Fatalf("emitted %d stream frames before bootstrap 502, want 0", emitted)
+		}
+	})
+
+	t.Run("leading newline then think block streams reasoning before content with no orphan newline", func(t *testing.T) {
+		resetListingCache()
+		origRead, origEmit, origOpen := readStreamChunk, emitStreamFrame, openHTTPStream
+		t.Cleanup(func() { readStreamChunk, emitStreamFrame, openHTTPStream = origRead, origEmit, origOpen })
+
+		chunks := []string{textFrame("\n"), textFrame("<think>plan</think>hi")}
+		idx := 0
+		openHTTPStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+			return hostStreamResponse{StatusCode: 200, StreamID: "nl-think"}, nil
+		}
+		readStreamChunk = func(id string) (hostReadResponse, error) {
+			if idx >= len(chunks) {
+				return hostReadResponse{Done: true}, nil
+			}
+			c := chunks[idx]
+			idx++
+			return hostReadResponse{Payload: []byte(c)}, nil
+		}
+		var out []string
+		var outMu sync.Mutex
+		emitStreamFrame = func(id string, payload []byte) error {
+			outMu.Lock()
+			out = append(out, string(payload))
+			outMu.Unlock()
+			return nil
+		}
+
+		if _, err := executeStream(pluginapi.ExecutorRequest{Model: "ultimate", Payload: payload, StorageJSON: testCredential(siteQoder), AuthID: "a"}, "", "target", modelSender()); err != nil {
+			t.Fatalf("executeStream error: %v", err)
+		}
+		joined := func() string {
+			outMu.Lock()
+			defer outMu.Unlock()
+			return strings.Join(out, "")
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for !strings.Contains(joined(), "data: [DONE]") && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		wire := joined()
+		if strings.Contains(wire, `"content":"\n"`) {
+			t.Fatalf("emitted orphan newline chunk ahead of reasoning: %s", wire)
+		}
+		rIdx := strings.Index(wire, `"reasoning_content":"plan"`)
+		cIdx := strings.Index(wire, `"content":"hi"`)
+		if rIdx < 0 || cIdx < 0 || rIdx > cIdx {
+			t.Fatalf("expected reasoning before content, got wire = %s", wire)
+		}
+	})
+}

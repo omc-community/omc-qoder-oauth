@@ -497,6 +497,7 @@ func (d *sseDecoder) flush() []string {
 type qoderEvents struct {
 	dec     sseDecoder
 	split   *splitter
+	thought thoughtSplitter
 	native  map[int]*nativeCall
 	index   int
 	finish  string
@@ -547,7 +548,7 @@ func (q *qoderEvents) flush() []qoderEvent {
 	if q.closed {
 		return out
 	}
-	pieces, ok := q.pieces(q.split.flush())
+	pieces, ok := q.flushContent()
 	out = append(out, pieces...)
 	if !ok {
 		q.closed = true
@@ -600,6 +601,45 @@ func (q *qoderEvents) pieces(found []callPiece) ([]qoderEvent, bool) {
 		}
 	}
 	return out, true
+}
+
+func (q *qoderEvents) thoughtPieces(found []thoughtPiece) ([]qoderEvent, bool) {
+	var out []qoderEvent
+	for _, piece := range found {
+		if piece.Err != "" {
+			return append(out, qoderEvent{Err: &qoderFailure{Status: 502, Message: piece.Err}}), false
+		}
+		if piece.Reasoning != "" {
+			q.said = true
+			out = append(out, qoderEvent{Reasoning: piece.Reasoning})
+		}
+		if piece.Text != "" {
+			pieces, ok := q.pieces(q.split.feed(piece.Text))
+			out = append(out, pieces...)
+			if !ok {
+				return out, false
+			}
+		}
+	}
+	return out, true
+}
+
+func (q *qoderEvents) content(text string) ([]qoderEvent, bool) {
+	return q.thoughtPieces(q.thought.feed(text))
+}
+
+func (q *qoderEvents) commitContent() ([]qoderEvent, bool) {
+	return q.thoughtPieces(q.thought.markCommitted())
+}
+
+func (q *qoderEvents) flushContent() ([]qoderEvent, bool) {
+	out, ok := q.thoughtPieces(q.thought.flush())
+	if !ok {
+		return out, false
+	}
+	pieces, ok := q.pieces(q.split.flush())
+	out = append(out, pieces...)
+	return out, ok
 }
 
 type sseFrame struct {
@@ -692,11 +732,17 @@ func (q *qoderEvents) line(line string) []qoderEvent {
 		}
 	}
 	if delta.ReasoningContent != "" {
+		pieces, ok := q.commitContent()
+		out = append(out, pieces...)
+		if !ok {
+			q.closed = true
+			return out
+		}
 		q.said = true
 		out = append(out, qoderEvent{Reasoning: delta.ReasoningContent})
 	}
 	if delta.Content != nil {
-		pieces, ok := q.pieces(q.split.feed(*delta.Content))
+		pieces, ok := q.content(*delta.Content)
 		out = append(out, pieces...)
 		if !ok {
 			q.closed = true
@@ -728,7 +774,7 @@ func (q *qoderEvents) line(line string) []qoderEvent {
 			if name == "" {
 				continue
 			}
-			pieces, ok := q.pieces(q.split.flush())
+			pieces, ok := q.flushContent()
 			out = append(out, pieces...)
 			if !ok {
 				q.closed = true
